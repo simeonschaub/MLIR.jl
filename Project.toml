@@ -11,5 +11,5 @@ MLIRGenerator = {path = "lib/MLIRGenerator"}
 
 [compat]
 MLIRGenerator = "0.1"
-MLIR_jll = "14,15,16,17,18,19,20,21"
+MLIR_jll = "14,15,16,17,18,19,20,21,22,23"
 julia = "1.10"
