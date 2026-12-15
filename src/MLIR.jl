@@ -15,12 +15,11 @@ const MLIR_VERSION = ScopedValue(
 # the dialects (`src/Dialects/N`), which can be older. libraries of newer versions need
 # bindings of their own for the C API, and use the newest dialect bindings.
 function version_dirs(dir)
-    return sort!(
-        map(
-            d -> parse(Int, d),
-            filter(d -> all(isdigit, d) && isdir(joinpath(dir, d)), readdir(dir)),
-        ),
-    )
+    names = filter(readdir(dir)) do name
+        all(isdigit, name) && isdir(joinpath(dir, name))
+    end
+    versions = map(name -> parse(Int, name), names)
+    return sort!(versions)
 end
 const API_VERSIONS = version_dirs(joinpath(@__DIR__, "API"))
 const DIALECT_VERSIONS = version_dirs(joinpath(@__DIR__, "Dialects"))

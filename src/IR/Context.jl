@@ -77,6 +77,9 @@ end
 
 # to simplify the API, we maintain a stack of contexts in task local storage
 # and pass them implicitly to MLIR API's that require them.
+# (the keys of the stacks of contexts, modules and blocks differ from those of Reactant's
+# copy of MLIR.jl, `:mlir_context_stack` etc., which holds its own types under them,
+# and both can be used in the same task.)
 function activate(ctx::Context)
     stack = get!(task_local_storage(), :MLIR_jl_context_stack) do
         return Context[]

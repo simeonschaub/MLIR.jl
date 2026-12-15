@@ -111,3 +111,16 @@ end
     ) === nothing
     @test MLIR.rewrite_bindings(:(using CEnum: CEnum), symbols, functions) === nothing
 end
+
+@testset "comparing signatures" begin
+    same(sig1, sig2) = MLIR.same_signature(API, sig1, OwnBindings, sig2)
+    @test same((:MlirContext, ()), (:MlirContext, ()))
+    @test same((:Cvoid, (:(Ptr{Ptr{Cvoid}}), :Cint)), (:Cvoid, (:(Ptr{Ptr{Cvoid}}), :Cint)))
+    @test !same((:Cvoid, (:Cint,)), (:Cvoid, (:Cuint,)))
+    @test !same((:Cvoid, (:Cint,)), (:Cvoid, ()))
+    @test !same((:Cint, ()), (:Cuint, ()))
+    # types that can't be told are different, also from themselves
+    @test !same((:NoSuchType, ()), (:NoSuchType, ()))
+    @test !same((:(Ptr{NoSuchType}), ()), (:(Ptr{NoSuchType}), ()))
+    @test !same((:(typeof(1)), ()), (:(typeof(1)), ()))
+end

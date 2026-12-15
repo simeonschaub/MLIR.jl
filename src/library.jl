@@ -46,7 +46,10 @@ mutable struct Library
     # the same for the library's own bindings (`api.__mlir_symbols`)
     api_table::Vector{Ptr{Cvoid}}
     # for each function of MLIR.jl's bindings (by `builtin_ids`), whether the library's own
-    # bindings have to be called instead, as their signature differs or MLIR.jl's lack it
+    # bindings have to be called instead, as their signature differs or MLIR.jl's lack it.
+    # calling the library's own bindings is always right, but `api` is only known at run
+    # time, so that is a dynamic call (about 50 ns and an allocation); MLIR.jl's bindings
+    # are called statically, and do the same wherever the signatures agree.
     custom::BitVector
 end
 
@@ -78,8 +81,10 @@ const builtin_signatures = Dict{String,Dict{Symbol,Any}}()
 const builtin_ids = Dict{Symbol,Int}()
 
 # rewrite a top-level expression of generated bindings: functions take the library to call
-# as their first argument, and call it through its table. `skip` drops definitions of
-# names it returns `true` for, e.g., types that MLIR.jl defines itself.
+# as their first argument, and call it through its table, i.e.,
+# `@ccall lib.name(arg::T, ...)::R` becomes `ccall(fptr(__lib, slot), R, (T, ...), arg, ...)`.
+# `skip` drops definitions of names it returns `true` for, e.g., types that MLIR.jl defines
+# itself.
 function rewrite_bindings(
     ex,
     symbols::Vector{Symbol},
@@ -96,11 +101,20 @@ function rewrite_bindings(
     elseif Meta.isexpr(ex, :function)
         sig, body = ex.args
         name = sig.args[1]::Symbol
-        has_ccall(body) || return ex
+        signature = nothing
+        body = postwalk(body) do x
+            call = match_ccall(x, name)
+            call === nothing && return x
+            signature === nothing && (signature = (call.rettype, Tuple(call.argtypes)))
+            fptr = :($(GlobalRef(MLIR, table))(__lib, $(slot!(symbols, call.name))))
+            return :(ccall($fptr, $(call.rettype), ($(call.argtypes...),), $(call.args...)))
+        end
+        # functions that don't call the library stay as they are
+        signature === nothing && return ex
         push!(functions, name)
-        signatures === nothing || (signatures[name] = ccall_signature(body))
+        signatures === nothing || (signatures[name] = signature)
         sig = Expr(:call, name, :(__lib::$(GlobalRef(MLIR, :Library))), sig.args[2:end]...)
-        return Expr(:function, sig, rewrite_ccalls(body, symbols, name, table))
+        return Expr(:function, sig, body)
     elseif Meta.isexpr(ex, :using)
         # dependencies are provided by `@bindings`, or the module of the built-in bindings
         return nothing
@@ -111,73 +125,52 @@ function rewrite_bindings(
     end
 end
 
+# the name that a top-level expression defines, if it is a type or a constant
 function defined_name(ex)
     if Meta.isexpr(ex, :struct)
         name = ex.args[2]
-        Meta.isexpr(name, :<:) ? name.args[1] : name
+        return Meta.isexpr(name, :<:) ? name.args[1] : name
     elseif Meta.isexpr(ex, :const) &&
         Meta.isexpr(ex.args[1], :(=)) &&
         ex.args[1].args[1] isa Symbol
-        ex.args[1].args[1]
+        return ex.args[1].args[1]
     else
-        nothing
+        return nothing
     end
 end
 
-has_ccall(ex) = ex isa Expr && (is_ccall(ex) || any(has_ccall, ex.args))
-# `(R, (T, ...))` of the (first) `@ccall f(x::T, ...)::R` in `ex`
-function ccall_signature(ex)
-    ex isa Expr || return nothing
-    if is_ccall(ex)
-        target, rettyp = ex.args[end].args
-        return (rettyp, Tuple(arg.args[2] for arg in target.args[2:end]))
-    end
-    for arg in ex.args
-        sig = ccall_signature(arg)
-        sig === nothing || return sig
-    end
-    return nothing
+# `f(x)` for `ex` and each of its subexpressions, innermost first, put together again
+function postwalk(f, ex)
+    ex isa Expr || return f(ex)
+    return f(Expr(ex.head, map(arg -> postwalk(f, arg), ex.args)...))
 end
-ccall_rettype(ex) = (sig = ccall_signature(ex); sig === nothing ? nothing : sig[1])
 
-# the type that a type expression of bindings in `mod` stands for
-resolve_type(mod::Core.Module, T::Symbol) = getglobal(mod, T)
-function resolve_type(mod::Core.Module, T::Expr)
-    Meta.isexpr(T, :curly) &&
-        return Core.apply_type(map(x -> resolve_type(mod, x), T.args)...)
-    return Core.eval(mod, T)
+# the parts of `@ccall lib.name(arg::T, ...)::R`, whatever `lib` is, or `nothing` if `ex`
+# is something else. `fname` is the function the call is in, for the error.
+function match_ccall(ex, fname)
+    Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@ccall") || return nothing
+    call = ex.args[end]
+    Meta.isexpr(call, :(::)) || error("unsupported @ccall in $fname")
+    target, rettype = call.args
+    Meta.isexpr(target, :call) && Meta.isexpr(target.args[1], :.) ||
+        error("unsupported @ccall in $fname")
+    name = target.args[1].args[2].value::Symbol
+    args = target.args[2:end]
+    all(arg -> Meta.isexpr(arg, :(::)), args) || error("unsupported @ccall in $fname")
+    return (;
+        name,
+        rettype,
+        args=map(arg -> arg.args[1], args),
+        argtypes=map(arg -> arg.args[2], args),
+    )
 end
-resolve_type(mod::Core.Module, T) = T
-is_ccall(ex) = Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@ccall")
 
-# `@ccall (lib).name(arg::T, ...)::R` -> `ccall(fptr(__lib, slot), R, (T, ...), arg, ...)`,
-# whatever `lib` is
-function rewrite_ccalls(ex, symbols::Vector{Symbol}, fname, table=:fptr)
-    ex isa Expr || return ex
-    if is_ccall(ex)
-        call = ex.args[end]
-        Meta.isexpr(call, :(::)) || error("unsupported @ccall in $fname")
-        target, rettyp = call.args
-        Meta.isexpr(target, :call) && Meta.isexpr(target.args[1], :.) ||
-            error("unsupported @ccall in $fname")
-        cname = target.args[1].args[2].value::Symbol
-        slot = findfirst(==(cname), symbols)
-        if slot === nothing
-            push!(symbols, cname)
-            slot = length(symbols)
-        end
-        args = target.args[2:end]
-        all(arg -> Meta.isexpr(arg, :(::)), args) || error("unsupported @ccall in $fname")
-        return Expr(
-            :call,
-            :ccall,
-            :($(GlobalRef(MLIR, table))(__lib, $slot)),
-            rettyp,
-            Expr(:tuple, map(arg -> arg.args[2], args)...),
-            map(arg -> arg.args[1], args)...,
-        )
-    end
-    return Expr(ex.head, map(arg -> rewrite_ccalls(arg, symbols, fname, table), ex.args)...)
+# the slot of the function `name` in `symbols`, which it is added to if it is new
+function slot!(symbols::Vector{Symbol}, name::Symbol)
+    slot = findfirst(==(name), symbols)
+    slot === nothing || return slot
+    push!(symbols, name)
+    return length(symbols)
 end
 
 """
@@ -191,31 +184,33 @@ names in its `ccall`s doesn't matter: it calls the library it is used with.
 Types that MLIR.jl defines (`MLIR.API.Types`) are used instead of the bindings' own.
 """
 macro bindings(path)
-    return esc(quote
-        const __mlir_symbols = Symbol[]
-        const __mlir_functions = Set{Symbol}()
-        const __mlir_signatures = Dict{Symbol,Any}()
-        # `Library.custom` for each version of MLIR.jl's bindings, computed when a library
-        # is first registered with these bindings (which, when that happens while
-        # precompiling, is saved with the module)
-        const __mlir_custom = Dict{Tuple{Int,Int},BitVector}()
-        # the bindings' dependencies, which the including package may not depend on
-        const CEnum = $(GlobalRef(MLIR, :CEnum))
-        using .CEnum: @cenum
-        const __MLIRTypes = $(GlobalRef(MLIR, :API)).Types
-        using .__MLIRTypes
-        include(
-            ex -> $(GlobalRef(MLIR, :rewrite_bindings))(
-                ex,
-                __mlir_symbols,
-                __mlir_functions,
-                name -> isdefined(__MLIRTypes, name),
-                __mlir_signatures,
-                :api_fptr,
-            ),
-            $path,
-        )
-    end)
+    return esc(
+        quote
+            const __mlir_symbols = Symbol[]
+            const __mlir_functions = Set{Symbol}()
+            const __mlir_signatures = Dict{Symbol,Any}()
+            # `Library.custom` for each version of MLIR.jl's bindings, computed when a library
+            # is first registered with these bindings (which, when that happens while
+            # precompiling, is saved with the module)
+            const __mlir_custom = Dict{Tuple{Int,Int},BitVector}()
+            # the bindings' dependencies, which the including package may not depend on
+            const CEnum = $(GlobalRef(MLIR, :CEnum))
+            using .CEnum: @cenum
+            const __MLIRTypes = $(GlobalRef(MLIR, :API)).Types
+            using .__MLIRTypes
+            include(
+                ex -> $(GlobalRef(MLIR, :rewrite_bindings))(
+                    ex,
+                    __mlir_symbols,
+                    __mlir_functions,
+                    name -> isdefined(__MLIRTypes, name),
+                    __mlir_signatures,
+                    :api_fptr,
+                ),
+                $path,
+            )
+        end,
+    )
 end
 
 ## function tables
@@ -239,17 +234,6 @@ api_symbols(lib::Library) = getglobal(lib.api, :__mlir_symbols)::Vector{Symbol}
     throw(
         MLIRException("$name is not available in MLIR library :$(lib.name) ($(lib.path))")
     )
-end
-
-"""
-    MLIR.dlsym(lib, name) -> Ptr{Cvoid}
-
-The address of the function `name` of `lib`, for functions that the bindings don't cover,
-e.g., the C API of out-of-tree dialects.
-"""
-function dlsym(lib::Library, name::Symbol)
-    lib.handle == C_NULL && error("MLIR library :$(lib.name) is not loaded")
-    return Libdl.dlsym(lib.handle, name)
 end
 
 function load!(lib::Library)
@@ -282,17 +266,31 @@ function load!(lib::Library)
     return lib
 end
 
+# whether two signatures, `(R, (T, ...))` as type expressions of bindings in `mod1` and
+# `mod2`, are the same types
 function same_signature(mod1, (R1, Ts1), mod2, (R2, Ts2))
     length(Ts1) == length(Ts2) || return false
-    try
-        resolve_type(mod1, R1) === resolve_type(mod2, R2) || return false
-        return all(
-            ((T1, T2),) -> resolve_type(mod1, T1) === resolve_type(mod2, T2), zip(Ts1, Ts2)
-        )
-    catch
-        return false
-    end
+    same_type(mod1, R1, mod2, R2) || return false
+    return all(((T1, T2),) -> same_type(mod1, T1, mod2, T2), zip(Ts1, Ts2))
 end
+
+function same_type(mod1, T1, mod2, T2)
+    T1 = resolve_type(mod1, T1)
+    return T1 !== nothing && T1 === resolve_type(mod2, T2)
+end
+
+# the type that a type expression of bindings in `mod` stands for, or `nothing` if it
+# can't be told. the generated bindings only use names and `A{B}`.
+function resolve_type(mod::Core.Module, T::Symbol)
+    return isdefined(mod, T) ? getglobal(mod, T) : nothing
+end
+function resolve_type(mod::Core.Module, T::Expr)
+    Meta.isexpr(T, :curly) || return nothing
+    args = map(x -> resolve_type(mod, x), T.args)
+    (first(args) isa Type && !any(isnothing, args)) || return nothing
+    return Core.apply_type(args...)
+end
+resolve_type(mod::Core.Module, T) = T
 
 # the version of LLVM a library was built from, if it exports `LLVMGetVersion`
 function library_version(path::String)
