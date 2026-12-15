@@ -145,7 +145,7 @@ for llvm_version in llvm_versions
                 "src",
                 "API",
                 string(llvm_version.major),
-                options["general"]["output_file_path"],
+                OPTIONS["general"]["output_file_path"],
             ),
         )
     end
