@@ -96,9 +96,9 @@ begin
                     # (`N` is known when compiling, so the check costs nothing)
                     check = if is_function
                         :(
-                        N == $(only(methods(getglobal(mod, op))).nargs - 2) ||
-                        throw_arguments($mod.$op, lib, N)
-                    )
+                            N == $(only(methods(getglobal(mod, op))).nargs - 2) ||
+                            throw_arguments($mod.$op, lib, N)
+                        )
                     else
                         nothing
                     end

@@ -15,8 +15,8 @@
     MLIR.Library
 
 An MLIR library that MLIR.jl can use. Libraries are registered under a name with
-[`MLIR.register_library!`](@ref), and looked up by calling `MLIR.Library(name)`. MLIR_jll's
-library, built against Julia's LLVM, is registered as `:jll`.
+[`MLIR.register_library!`](@ref), and looked up by calling `MLIR.Library(name)`. Loading
+MLIR_jll registers its library, built against Julia's LLVM, as `:jll`.
 
 Contexts, modules and operations remember the library that created them, and API calls
 with such an argument use that library. Other calls use the current library (see
@@ -360,7 +360,12 @@ end
 function Library(name::Symbol)
     lock(libraries_lock) do
         get(libraries, name) do
-            error("no MLIR library is registered as :$name")
+            hint = if name === :jll
+                " (MLIR_jll's library is registered when MLIR_jll is loaded)"
+            else
+                ""
+            end
+            error("no MLIR library is registered as :$name$hint")
         end
     end
 end
@@ -436,7 +441,7 @@ The current MLIR library:
 1. the library of the most recently activated context or [`MLIR.library!`](@ref) block;
 2. otherwise, the only library that is registered, or the only one that has contexts (all
    MLIR objects belong to a context, so they belong to that library);
-3. otherwise, before any contexts exist, MLIR_jll's library (`:jll`).
+3. otherwise, before any contexts exist, MLIR_jll's library (`:jll`), if it is loaded.
 
 When several libraries have contexts, there is no current library outside of a context or
 `MLIR.library!` block, and API calls that can't tell their library from their arguments
@@ -465,12 +470,23 @@ end
 @noinline function implied_library_slow()
     lock(libraries_lock) do
         live_contexts = MLIR.live_contexts[]
+        isempty(libraries) && throw(
+            MLIRException(
+                "no MLIR library is loaded: load MLIR_jll (`using MLIR_jll`) to use its library, or register one with `MLIR.register_library!`",
+            ),
+        )
         length(live_contexts) == 1 && return only(keys(live_contexts))
-        isempty(live_contexts) && return libraries[:jll]
+        if isempty(live_contexts) && haskey(libraries, :jll)
+            return libraries[:jll]
+        end
         names = join((":$(l.name)" for l in keys(live_contexts)), ", ", " and ")
         throw(
             MLIRException(
-                "several MLIR libraries have contexts ($names), so the library of this call is ambiguous: make one current with `IR.@with_context ctx` or `MLIR.library!(lib) do ... end`",
+                if isempty(live_contexts)
+                    "several MLIR libraries are loaded ($(join((":$n" for n in keys(libraries)), ", ", " and "))) and none is current: create a context with `IR.Context(...; library)`, or use `MLIR.library!(lib) do ... end`"
+                else
+                    "several MLIR libraries have contexts ($names), so the library of this call is ambiguous: make one current with `IR.@with_context ctx` or `MLIR.library!(lib) do ... end`"
+                end,
             ),
         )
     end
