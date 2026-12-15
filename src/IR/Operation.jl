@@ -1,6 +1,12 @@
 @checked struct Operation
     ref::API.MlirOperation
+    # the library the operation belongs to, so that it can be used (e.g., printed) outside
+    # of the block that created it
+    library::Library
 end
+
+Operation(ref::API.MlirOperation) = Operation(ref, MLIR.library())
+MLIR.argument_library(op::Operation) = op.library
 
 dispose(op::Operation) = mark_dispose(API.mlirOperationDestroy, op)
 
@@ -37,18 +43,21 @@ function Base.show(io::IO, operation::Operation)
     buffer = IOBuffer()
     ref = Ref(buffer)
 
-    flags = API.mlirOpPrintingFlagsCreate()
-
-    if get(io, :debug, false)
-        # MLIR 16 added whether to enable it, as the first argument
-        if MLIR_VERSION[] >= v"16"
-            API.mlirOpPrintingFlagsEnableDebugInfo(flags, true, false)
-        else
-            API.mlirOpPrintingFlagsEnableDebugInfo(flags, false)
+    # the flags have to come from the library of the operation
+    lib = operation.library
+    MLIR.library!(lib) do
+        flags = API.mlirOpPrintingFlagsCreate()
+        if get(io, :debug, false)
+            # MLIR 16 added whether to enable it, as the first argument
+            if lib.version >= v"16"
+                API.mlirOpPrintingFlagsEnableDebugInfo(flags, true, false)
+            else
+                API.mlirOpPrintingFlagsEnableDebugInfo(flags, false)
+            end
         end
+        API.mlirOperationPrintWithFlags(operation, flags, c_print_callback, ref)
+        API.mlirOpPrintingFlagsDestroy(flags)
     end
-    API.mlirOperationPrintWithFlags(operation, flags, c_print_callback, ref)
-    API.mlirOpPrintingFlagsDestroy(flags)
 
     return write(io, rstrip(String(take!(buffer))))
 end
@@ -88,7 +97,7 @@ end
 
 Creates a deep copy of an operation. The operation is not inserted and ownership is transferred to the caller.
 """
-Base.copy(op::Operation) = Operation(mark_alloc(API.mlirOperationClone(op)))
+Base.copy(op::Operation) = Operation(mark_alloc(API.mlirOperationClone(op)), op.library)
 
 """
     context(op)

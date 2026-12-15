@@ -1,51 +1,111 @@
 module API
 
-using ..MLIR: MLIR_VERSION, MLIRException, MLIR_VERSION_MIN, MLIR_VERSION_MAX
+using ..MLIR:
+    MLIR,
+    MLIRException,
+    MLIR_VERSION_MIN,
+    MLIR_VERSION_MAX,
+    Library,
+    route_library,
+    rewrite_bindings,
+    builtin_symbols,
+    builtin_functions,
+    builtin_signatures,
+    builtin_ids
 
 include("Types.jl")
+
+# the names that the built-in bindings define
+const builtin_ops = Set{Symbol}()
 using .Types
 
 # generate versioned API modules
-for dir in Base.Filesystem.readdir(joinpath(@__DIR__))
-    isdir(joinpath(@__DIR__, dir)) || continue
+for dir in string.(MLIR.API_VERSIONS)
     @eval module $(Symbol(:v, dir))
-        using ...MLIR: MLIR_VERSION, mlir_c
+        using CEnum: CEnum, @cenum
         using ..API.Types
-        include(joinpath(@__DIR__, $dir, "libMLIR_h.jl"))
+        # the functions call the library they are passed (see `rewrite_bindings`)
+        include(
+            ex -> $rewrite_bindings(
+                ex,
+                $builtin_symbols,
+                $builtin_functions,
+                Returns(false),
+                $(get!(Dict, builtin_signatures, dir)),
+            ),
+            joinpath(@__DIR__, $dir, "libMLIR_h.jl"),
+        )
     end
 end
 
 # generate version-less API functions
 begin
-    local ops = mapreduce(∪, [v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
-        filter(names(mod; all=true)) do name
-            name ∉ [nameof(mod), :eval, :include] && !startswith(string(name), '#')
-        end
-    end
+    local version_mods = [getglobal(API, Symbol(:v, v)) for v in MLIR.API_VERSIONS]
+    local ops = builtin_ops
+    union!(
+        ops,
+        mapreduce(∪, version_mods) do mod
+            filter(names(mod; all=true)) do name
+                name ∉ [nameof(mod), :eval, :include] && !startswith(string(name), '#')
+            end
+        end,
+    )
 
     for op in ops
-        container_mods = filter([v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
+        container_mods = filter(version_mods) do mod
             op in names(mod; all=true)
         end
         container_mods = map(container_mods) do mod
             mod, VersionNumber(string(nameof(mod)))
         end
 
-        @eval function $op(args...; kwargs...)
-            version = MLIR_VERSION[]
-            if !(
-                $MLIR_VERSION_MIN <= version < $(VersionNumber(MLIR_VERSION_MAX.major + 1))
-            )
-                error("Unsupported MLIR version $version")
-            end
+        # functions that call the library take it as their first argument
+        is_function = op in builtin_functions
 
+        # what the function returns, according to the newest bindings that have it. the
+        # bindings of other libraries are expected to agree, which keeps calls of the
+        # function inferrable when they use those.
+        rettype = Any
+        for (mod, version) in reverse(container_mods)
+            sigs = get(builtin_signatures, string(version.major), Dict{Symbol,Any}())
+            if haskey(sigs, op)
+                rettype = Core.eval(mod, sigs[op][1])
+                break
+            end
+        end
+
+        # `Vararg{Any,N}`, as Julia doesn't specialize on arguments that are only passed on
+        @eval @inline function $op(args::Vararg{Any,N}) where {N}
+            return $op(route_library(args...), args...)
+        end
+
+        id = is_function ? (builtin_ids[op] = length(builtin_ids) + 1) : 0
+
+        @eval function $op(lib::Library, args::Vararg{Any,N}) where {N}
+            # a library's own bindings, where they differ from MLIR.jl's (see `load!`)
+            if $(id > 0) && @inbounds lib.custom[$id]
+                api = lib.api::Core.Module
+                return call_bindings(api, $(QuoteNode(op)), lib, args...)::$rettype
+            end
+            major = lib.major
             $(
-                map(container_mods) do (mod, version)
+                map(reverse(container_mods)) do (mod, version)
+                    call =
+                        is_function ? :($mod.$op(lib, args...)) : :($mod.$op(args...))
+                    # a `MethodError` of bindings that take the library would show it.
+                    # (`N` is known when compiling, so the check costs nothing)
+                    check = if is_function
+                        :(
+                            N == $(only(methods(getglobal(mod, op))).nargs - 2) ||
+                            throw_arguments($mod.$op, lib, N)
+                        )
+                    else
+                        nothing
+                    end
                     :(
-                        if @v_str($(version.major)) <=
-                            version <
-                            @v_str($(version.major + 1))
-                            return $mod.$op(args...; kwargs...)
+                        if major == $(version.major)
+                            $check
+                            return $call
                         end
                     )
                 end...
@@ -55,7 +115,7 @@ begin
                 MLIRException(
                     string(
                         $op,
-                        " is not implemented for MLIR $(version.major). You can find it in MLIR ",
+                        " is not implemented for MLIR $(lib.version.major). You can find it in MLIR ",
                         $(join(
                             map(container_mods) do (_, version)
                                 "$(version.major)"
@@ -69,6 +129,74 @@ begin
             )
         end
     end
+end
+
+# `f` of MLIR.jl's bindings was called with `n` arguments, which it doesn't take
+@noinline function throw_arguments(f, lib::Library, n::Int)
+    names = Base.method_argnames(only(methods(f)))[3:end]
+    throw(
+        MLIRException(
+            string(
+                nameof(f),
+                " takes ",
+                length(names),
+                length(names) == 1 ? " argument" : " arguments",
+                " (",
+                join(names, ", "),
+                ") in MLIR ",
+                lib.major,
+                ", but was called with ",
+                n,
+                ".",
+            ),
+        ),
+    )
+end
+
+# call the function `name` of bindings included with `MLIR.@bindings`
+function call_bindings(api::Module, name::Symbol, lib::Library, args...)
+    isdefined(api, name) || throw(
+        MLIRException(
+            "$name is not available in the bindings of MLIR library :$(lib.name)"
+        ),
+    )
+    f = getglobal(api, name)
+    # functions that call the library take it as their first argument. (one call, as
+    # backtraces would show the line of two that only differ in their arguments as 0)
+    fargs = name in getglobal(api, :__mlir_functions)::Set{Symbol} ? (lib, args...) : args
+    return f(fargs...)
+end
+
+"""
+    API.call(name, args...)
+
+Call the C API function `name`, also if MLIR.jl's bindings don't define it but those of
+the library do (see [`MLIR.@bindings`](@ref)).
+"""
+function call(name::Symbol, args...)
+    lib = route_library(args...)
+    if lib.api !== nothing
+        return call_bindings(lib.api, name, lib, args...)
+    end
+    name in builtin_ops || throw(
+        MLIRException(
+            "$name is not available in MLIR library :$(lib.name) (MLIR $(lib.version))"
+        ),
+    )
+    return getglobal(API, name)(lib, args...)
+end
+
+# functions that MLIR.jl uses which are not part of upstream's C API, but which some
+# libraries have (e.g., Reactant's), so they can only be called with bindings of those
+for op in (
+    :mlirOperationParse,
+    :mlirIsFunctionOpInterface,
+    :mlirGetFunctionTypeFromOperation,
+    :mlirDenseElementsAttrGetInt16SplatValue,
+    :mlirDenseElementsAttrGetUInt16SplatValue,
+)
+    isdefined(API, op) && continue
+    @eval $op(args...) = call($(QuoteNode(op)), args...)
 end
 
 function print_callback(str::API.MlirStringRef, userdata)
