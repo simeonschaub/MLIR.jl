@@ -119,7 +119,7 @@ function All(vector::Value; result=nothing::Union{Nothing, IR.Type}, location=Lo
 end
 
 """
-`Any`
+`Any_`
 
 Result Type must be a Boolean type scalar.
 
@@ -133,7 +133,7 @@ Vector must be a vector of Boolean type.
 %result = spirv.Any %vector : vector<4xi1>
 ```
 """
-function Any(vector::Value; result=nothing::Union{Nothing, IR.Type}, location=Location())
+function Any_(vector::Value; result=nothing::Union{Nothing, IR.Type}, location=Location())
     op_ty_results = IR.Type[]
     operands = Value[vector, ]
     owned_regions = Region[]

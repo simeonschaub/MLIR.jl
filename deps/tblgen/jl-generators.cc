@@ -121,9 +121,12 @@ namespace {
     if (std::isdigit(name[0])) {
       name = "_" + name;
     }
-    // check if name colides with Julia keywords, generated module name, or
-    // "location": https://docs.julialang.org/en/v1/base/base/#Keywords
+    // check if name colides with Julia keywords, generated module name,
+    // "location", or a type that Julia exports, as a function of that name would
+    // add a constructor to it (e.g. `spirv.Any`):
+    // https://docs.julialang.org/en/v1/base/base/#Keywords
     std::vector<std::string> reservedKeywords = {
+        "Any",
         "include", "location", "baremodule", "begin",  "break",    "catch",
         "const",   "continue", "do",         "else",   "elseif",   "end",
         "export",  "false",    "finally",    "for",    "function", "global",
