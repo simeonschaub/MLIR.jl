@@ -33,7 +33,9 @@ begin
 
         @eval function $op(args...; kwargs...)
             version = MLIR_VERSION[]
-            if !($MLIR_VERSION_MIN <= version < $(VersionNumber(MLIR_VERSION_MAX.major + 1)))
+            if !(
+                $MLIR_VERSION_MIN <= version < $(VersionNumber(MLIR_VERSION_MAX.major + 1))
+            )
                 error("Unsupported MLIR version $version")
             end
 

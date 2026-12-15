@@ -21,17 +21,19 @@ end
 
 begin
     # list dialect operations
-    local dialectops = mapreduce(mergewith!(∪), [v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
-        dialects = filter(names(mod; all=true)) do dialect
-            dialect ∉ [nameof(mod), :eval, :include] && !startswith(string(dialect), '#')
-        end
+    local dialectops =
+        mapreduce(mergewith!(∪), [v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
+            dialects = filter(names(mod; all=true)) do dialect
+                dialect ∉ [nameof(mod), :eval, :include] &&
+                    !startswith(string(dialect), '#')
+            end
 
-        Dict(
-            dialect => filter(names(getproperty(mod, dialect); all=true)) do name
-                name ∉ [dialect, :eval, :include] && !startswith(string(name), '#')
-            end for dialect in dialects
-        )
-    end
+            Dict(
+                dialect => filter(names(getproperty(mod, dialect); all=true)) do name
+                    name ∉ [dialect, :eval, :include] && !startswith(string(name), '#')
+                end for dialect in dialects
+            )
+        end
 
     # generate version-less dialect modules
     for (dialect, ops) in dialectops
@@ -41,17 +43,22 @@ begin
         end
 
         for op in ops
-            container_mods = filter([v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
-                dialect in names(mod; all=true) &&
-                    op in names(getproperty(mod, dialect); all=true)
-            end
+            container_mods =
+                filter([v14, v15, v16, v17, v18, v19, v20, v21, v22, v23]) do mod
+                    dialect in names(mod; all=true) &&
+                        op in names(getproperty(mod, dialect); all=true)
+                end
             container_mods = map(container_mods) do mod
                 mod, VersionNumber(string(nameof(mod)))
             end
 
             @eval mod function $op(args...; kwargs...)
                 version = MLIR_VERSION[]
-                if !($MLIR_VERSION_MIN <= version < $(VersionNumber(MLIR_VERSION_MAX.major + 1)))
+                if !(
+                    $MLIR_VERSION_MIN <=
+                    version <
+                    $(VersionNumber(MLIR_VERSION_MAX.major + 1))
+                )
                     error("Unsupported MLIR version $version")
                 end
 
