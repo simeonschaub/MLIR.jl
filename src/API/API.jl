@@ -10,7 +10,8 @@ using ..MLIR:
     rewrite_bindings,
     builtin_symbols,
     builtin_functions,
-    builtin_returns
+    builtin_signatures,
+    builtin_ids
 
 include("Types.jl")
 
@@ -30,7 +31,7 @@ for dir in string.(MLIR.API_VERSIONS)
                 $builtin_symbols,
                 $builtin_functions,
                 Returns(false),
-                $(get!(Dict, builtin_returns, dir)),
+                $(get!(Dict, builtin_signatures, dir)),
             ),
             joinpath(@__DIR__, $dir, "libMLIR_h.jl"),
         )
@@ -66,47 +67,41 @@ begin
         # function inferrable when they use those.
         rettype = Any
         for (mod, version) in reverse(container_mods)
-            returns = get(builtin_returns, string(version.major), Dict{Symbol,Any}())
-            if haskey(returns, op)
-                rettype = Core.eval(mod, returns[op])
+            sigs = get(builtin_signatures, string(version.major), Dict{Symbol,Any}())
+            if haskey(sigs, op)
+                rettype = Core.eval(mod, sigs[op][1])
                 break
             end
         end
 
-        @eval function $op(args...; kwargs...)
-            return $op(route_library(args...), args...; kwargs...)
+        # `Vararg{Any,N}`, as Julia doesn't specialize on arguments that are only passed on
+        @eval @inline function $op(args::Vararg{Any,N}) where {N}
+            return $op(route_library(args...), args...)
         end
 
-        @eval function $op(lib::Library, args...; kwargs...)
-            api = lib.api
-            if api !== nothing
-                return call_bindings(
-                    api, $(QuoteNode(op)), lib, args...; kwargs...
-                )::$rettype
+        id = is_function ? (builtin_ids[op] = length(builtin_ids) + 1) : 0
+
+        @eval function $op(lib::Library, args::Vararg{Any,N}) where {N}
+            # a library's own bindings, where they differ from MLIR.jl's (see `load!`)
+            if $(id > 0) && @inbounds lib.custom[$id]
+                api = lib.api::Core.Module
+                return call_bindings(api, $(QuoteNode(op)), lib, args...)::$rettype
             end
-            version = lib.version
-            $(
-                map(container_mods) do (mod, version)
-                    call = if is_function
-                        :($mod.$op(lib, args...; kwargs...))
-                    else
-                        :($mod.$op(args...; kwargs...))
+            major = lib.major
+            $(map(reverse(container_mods)) do (mod, version)
+                call = is_function ? :($mod.$op(lib, args...)) : :($mod.$op(args...))
+                :(
+                    if major == $(version.major)
+                        return $call
                     end
-                    :(
-                        if @v_str($(version.major)) <=
-                            version <
-                            @v_str($(version.major + 1))
-                            return $call
-                        end
-                    )
-                end...
-            )
+                )
+            end...)
 
             throw(
                 MLIRException(
                     string(
                         $op,
-                        " is not implemented for MLIR $(version.major). You can find it in MLIR ",
+                        " is not implemented for MLIR $(lib.version.major). You can find it in MLIR ",
                         $(join(
                             map(container_mods) do (_, version)
                                 "$(version.major)"
