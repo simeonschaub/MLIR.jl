@@ -88,14 +88,28 @@ begin
                 return call_bindings(api, $(QuoteNode(op)), lib, args...)::$rettype
             end
             major = lib.major
-            $(map(reverse(container_mods)) do (mod, version)
-                call = is_function ? :($mod.$op(lib, args...)) : :($mod.$op(args...))
-                :(
-                    if major == $(version.major)
-                        return $call
+            $(
+                map(reverse(container_mods)) do (mod, version)
+                    call =
+                        is_function ? :($mod.$op(lib, args...)) : :($mod.$op(args...))
+                    # a `MethodError` of bindings that take the library would show it.
+                    # (`N` is known when compiling, so the check costs nothing)
+                    check = if is_function
+                        :(
+                        N == $(only(methods(getglobal(mod, op))).nargs - 2) ||
+                        throw_arguments($mod.$op, lib, N)
+                    )
+                    else
+                        nothing
                     end
-                )
-            end...)
+                    :(
+                        if major == $(version.major)
+                            $check
+                            return $call
+                        end
+                    )
+                end...
+            )
 
             throw(
                 MLIRException(
@@ -117,19 +131,40 @@ begin
     end
 end
 
+# `f` of MLIR.jl's bindings was called with `n` arguments, which it doesn't take
+@noinline function throw_arguments(f, lib::Library, n::Int)
+    names = Base.method_argnames(only(methods(f)))[3:end]
+    throw(
+        MLIRException(
+            string(
+                nameof(f),
+                " takes ",
+                length(names),
+                length(names) == 1 ? " argument" : " arguments",
+                " (",
+                join(names, ", "),
+                ") in MLIR ",
+                lib.major,
+                ", but was called with ",
+                n,
+                ".",
+            ),
+        ),
+    )
+end
+
 # call the function `name` of bindings included with `MLIR.@bindings`
-function call_bindings(api::Module, name::Symbol, lib::Library, args...; kwargs...)
+function call_bindings(api::Module, name::Symbol, lib::Library, args...)
     isdefined(api, name) || throw(
         MLIRException(
             "$name is not available in the bindings of MLIR library :$(lib.name)"
         ),
     )
     f = getglobal(api, name)
-    if name in getglobal(api, :__mlir_functions)::Set{Symbol}
-        return f(lib, args...; kwargs...)
-    else
-        return f(args...; kwargs...)
-    end
+    # functions that call the library take it as their first argument. (one call, as
+    # backtraces would show the line of two that only differ in their arguments as 0)
+    fargs = name in getglobal(api, :__mlir_functions)::Set{Symbol} ? (lib, args...) : args
+    return f(fargs...)
 end
 
 """

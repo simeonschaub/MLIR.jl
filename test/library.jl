@@ -92,6 +92,32 @@ end
     IR.dispose(ctx_jll)
 end
 
+@testset "arguments of API functions" begin
+    ctx = IR.Context()
+    IR.activate(ctx)
+    lib = MLIR.library()
+    major = lib.major
+    type = IR.Type(Int32)
+    # a number of arguments that the version of MLIR doesn't take
+    msg = "mlirTypeIsAInteger takes 1 argument (type) in MLIR $major, but was called with 2"
+    @test_throws msg API.mlirTypeIsAInteger(type, 2)
+    @test_throws msg API.mlirTypeIsAInteger(lib, type, 2)
+    @test_throws "but was called with 0" API.mlirTypeIsAInteger()
+    @test_throws "but was called with 0" API.mlirTypeIsAInteger(lib)
+    # a number of arguments that only another version takes
+    if major >= 16
+        @test_throws "takes 3 arguments (flags, enable, prettyForm) in MLIR $major" API.mlirOpPrintingFlagsEnableDebugInfo(
+            lib, C_NULL, false
+        )
+    else
+        @test_throws "takes 2 arguments (flags, prettyForm) in MLIR $major" API.mlirOpPrintingFlagsEnableDebugInfo(
+            lib, C_NULL, false, false
+        )
+    end
+    IR.deactivate(ctx)
+    IR.dispose(ctx)
+end
+
 @testset "rewriting bindings" begin
     symbols = Symbol[]
     functions = Set{Symbol}()
