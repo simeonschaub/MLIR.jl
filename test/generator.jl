@@ -24,6 +24,39 @@ end
 
 Core.eval(ScriptMLIR, :(libmlir = $(MLIR_jll.get_mlir_c_path())))
 
+# Bindings that a package ships, like those of a library with C API of its own: the ones of this version of MLIR and
+# a function that they don't have.
+const CUSTOM_BINDINGS = joinpath(mktempdir(), "libMLIR_custom.jl")
+write(
+    CUSTOM_BINDINGS,
+    read(MLIRGenerator.srcdir("API", string(Base.libllvm_version.major), "libMLIR_h.jl"), String),
+    """
+    function customContextCreate()
+        @ccall mlir_c.mlirContextCreate()::MlirContext
+    end
+    """,
+)
+
+# older wrappers than the library, where there are any that the tests below work with
+const OLDER_DIALECTS = Base.libllvm_version >= v"17" ? VersionNumber(Base.libllvm_version.major - 1) : Base.libllvm_version
+
+@eval module CustomMLIR
+import MLIR_jll
+
+module API
+using MLIRGenerator: @include_mlir_api
+@include_mlir_api libmlir = MLIR_jll.mlir_c version = Base.libllvm_version bindings = $CUSTOM_BINDINGS
+end
+
+using MLIRGenerator: @include_mlir_ir
+@include_mlir_ir
+
+module Dialects
+using MLIRGenerator: @include_mlir_dialects
+@include_mlir_dialects version = $OLDER_DIALECTS
+end
+end
+
 # port of `ir.jl` and `runtests.jl` for any generated binding `MLIR`
 function test_ir(MLIR::Module)
     IR, API, arith, builtin = MLIR.IR, MLIR.API, MLIR.Dialects.arith, MLIR.Dialects.builtin
@@ -102,6 +135,33 @@ end
         test_ir(ScriptMLIR)
     end
 
+    @testset "custom bindings" begin
+        @test CustomMLIR.API.MLIR_VERSION == Base.libllvm_version
+        @test CustomMLIR.Dialects.DIALECTS_VERSION == VersionNumber(OLDER_DIALECTS.major)
+        holder = getfield(CustomMLIR.Dialects, Symbol(:v, OLDER_DIALECTS.major))
+        @test CustomMLIR.Dialects.arith === holder.arith
+
+        # a function that only the custom bindings have
+        ref = CustomMLIR.API.customContextCreate()
+        @test ref isa CustomMLIR.API.MlirContext
+        ctx = CustomMLIR.IR.Context(ref)
+        CustomMLIR.IR.activate(ctx)
+        CustomMLIR.IR.load_all_available_dialects()
+        op = CustomMLIR.Dialects.arith.constant(; value=true, result=CustomMLIR.IR.Type(Bool))
+        @test CustomMLIR.IR.name(op) == "arith.constant"
+        @test occursin("arith.constant", sprint(show, op))
+        CustomMLIR.IR.deactivate(ctx)
+        CustomMLIR.IR.dispose(ctx)
+
+        # the bindings don't have to be of a version that MLIRGenerator ships
+        mod = Module(:API)
+        ex = macroexpand(
+            mod, :($MLIRGenerator.@include_mlir_api libmlir = "x" version = v"99" bindings = $CUSTOM_BINDINGS)
+        )
+        @test occursin("libMLIR_custom.jl", string(ex))
+        @test any(arg -> arg == :(const MLIR_VERSION = $(v"99")), ex.args)
+    end
+
     @testset "dialect versions" begin
         versions = MLIRGenerator.available_versions("Dialects")
         @test MLIRGenerator.dialects_version(first(versions)) == first(versions)
@@ -145,6 +205,13 @@ end
         @test_throws "given more than once" macroexpand(
             mod, :($MLIRGenerator.@include_mlir_api libmlir = "x" version = v"21" version = v"21")
         )
+        @test_throws "does not exist" macroexpand(
+            mod, :($MLIRGenerator.@include_mlir_api libmlir = "x" version = v"21" bindings = "nofile.jl")
+        )
+        @test_throws "must be the path of a file" macroexpand(
+            mod, :($MLIRGenerator.@include_mlir_api libmlir = "x" version = v"21" bindings = 1)
+        )
+
         # wrappers newer than the library
         newer = VersionNumber(Base.libllvm_version.major + 1)
         @test_throws "requested, but `API` is bound to" macroexpand(
