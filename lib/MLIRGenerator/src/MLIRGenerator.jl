@@ -51,6 +51,7 @@ end
 module MLIRGenerator
 
 import CEnum
+import Libdl
 import Preferences
 
 export @include_mlir_api, @include_mlir_ir, @include_mlir_dialects
@@ -240,6 +241,58 @@ function dialects_version(version::VersionNumber)
     return VersionNumber(majors[i])
 end
 
+# The value that `ex` (see `resolve_lib`) has in `mod` right now, or `nothing` if it has none yet.
+function lib_value(mod::Module, ex)
+    ex isa String && return ex
+    path = Symbol[]
+    while Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
+        pushfirst!(path, ex.args[2].value)
+        ex = ex.args[1]
+    end
+    ex isa Symbol || return nothing
+    m = mod
+    while !isdefined(m, ex)
+        parentmodule(m) === m && return nothing
+        m = parentmodule(m)
+    end
+    value = getfield(m, ex)
+    for name in path
+        (value isa Module && isdefined(value, name)) || return nothing
+        value = getfield(value, name)
+    end
+    return value
+end
+
+"""
+    library_version(lib)
+
+The version of LLVM that the library `lib` (a path, a name or a `Libdl.LazyLibrary`) was built from, or `nothing`
+if it can't be loaded or doesn't export `LLVMGetVersion` (which LLVM 16 added).
+"""
+function library_version(lib)
+    (lib === nothing || lib == "") && return nothing
+    try
+        handle = Libdl.dlopen(lib, Libdl.RTLD_LAZY | Libdl.RTLD_LOCAL | Libdl.RTLD_DEEPBIND; throw_error=false)
+        handle === nothing && return nothing
+        f = Libdl.dlsym(handle, :LLVMGetVersion; throw_error=false)
+        f === nothing && return nothing
+        major, minor, patch = Ref{Cuint}(), Ref{Cuint}(), Ref{Cuint}()
+        ccall(f, Cvoid, (Ptr{Cuint}, Ptr{Cuint}, Ptr{Cuint}), major, minor, patch)
+        return VersionNumber(major[], minor[], patch[])
+    catch
+        return nothing
+    end
+end
+
+# `version` is what the bindings and the version checks of `IR` are chosen by, so a wrong one fails in ways that are
+# hard to trace back (e.g. a crash in a call with the arguments of another version). If the library is already known
+# and says which LLVM it was built from, compare.
+function check_library_version(mod::Module, lib, version::VersionNumber)
+    actual = library_version(lib_value(mod, lib))
+    (actual === nothing || actual.major == version.major) && return nothing
+    throw(ArgumentError("`version=$version` was given, but `$lib` reports that it was built from LLVM $actual"))
+end
+
 function dialect_name(file)
     for line in eachline(file)
         m = match(r"^module\s+(\S+)", line)
@@ -262,7 +315,8 @@ Define the MLIR C API (MLIR.jl's `MLIR.API`) in the calling module, which must b
   a library name or a `Libdl.LazyLibrary`. It is resolved like a name written in the calling module, and also in
   its parents, so `libmlir=MyPackage.libMLIR` works from `MyPackage.MLIR.API`.
 - `version`: MLIR version of `libmlir`, e.g. `v"21"`. It is evaluated at expansion time and only the major version
-  is used. Bound to the constant `MLIR_VERSION`.
+  is used. Bound to the constant `MLIR_VERSION`. If `libmlir` can already be loaded at expansion time and exports
+  `LLVMGetVersion`, the version it reports must have the same major version.
 - `bindings`: path of a file with the bindings to use instead of the ones MLIRGenerator ships for `version`, for a
   library whose C API is not upstream's of a released version (e.g. a development snapshot, or a library that also
   has the C API of out-of-tree dialects). It is evaluated at expansion time, so `joinpath(@__DIR__, "file.jl")`
@@ -283,6 +337,7 @@ macro include_mlir_api(args...)
     end
     lib = kwargs[:libmlir]
     libimport = resolve_lib(__module__, lib)
+    check_library_version(__module__, lib, version)
 
     ex = Expr(:toplevel)
     libimport === nothing || push!(ex.args, libimport)

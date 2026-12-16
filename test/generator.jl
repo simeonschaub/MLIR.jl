@@ -176,6 +176,34 @@ end
         @test ScriptMLIR.Dialects.DIALECTS_VERSION == VersionNumber(Base.libllvm_version.major)
     end
 
+    @testset "library version" begin
+        path = MLIR_jll.get_mlir_c_path()
+        # LLVM 16 added `LLVMGetVersion`
+        can_tell = Base.libllvm_version >= v"16"
+        if can_tell
+            @test MLIRGenerator.library_version(path).major == Base.libllvm_version.major
+        else
+            @test MLIRGenerator.library_version(path) === nothing
+        end
+        @test MLIRGenerator.library_version("") === nothing
+        @test MLIRGenerator.library_version("libdoesnotexist") === nothing
+
+        # the library a name refers to, as far as it is known when the macro is expanded
+        @test MLIRGenerator.lib_value(@__MODULE__, "x") == "x"
+        @test MLIRGenerator.lib_value(ScriptMLIR.API, :(ScriptMLIR.libmlir)) == path
+        @test MLIRGenerator.lib_value(ScriptMLIR.API, :(ScriptMLIR.nolib)) === nothing
+        @test MLIRGenerator.lib_value(ScriptMLIR.API, :(NoModule.lib)) === nothing
+
+        mod = Module(:API)
+        wrong = VersionNumber(Base.libllvm_version.major + 1)
+        ex = :($MLIRGenerator.@include_mlir_api libmlir = $path version = $wrong bindings = $CUSTOM_BINDINGS)
+        if can_tell
+            @test_throws "reports that it was built from LLVM $(Base.libllvm_version.major)" macroexpand(mod, ex)
+        else
+            @test macroexpand(mod, ex) isa Expr
+        end
+    end
+
     @testset "several bindings in one task" begin
         ctx = MLIR.IR.Context()
         MLIR.IR.activate(ctx)
