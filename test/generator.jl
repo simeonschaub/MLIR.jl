@@ -102,6 +102,20 @@ end
         test_ir(ScriptMLIR)
     end
 
+    @testset "dialect versions" begin
+        versions = MLIRGenerator.available_versions("Dialects")
+        @test MLIRGenerator.dialects_version(first(versions)) == first(versions)
+        @test MLIRGenerator.dialects_version(last(versions)) == last(versions)
+        # only the major version counts
+        @test MLIRGenerator.dialects_version(VersionNumber(last(versions).major, 1, 8)) == last(versions)
+        # a library newer than the wrappers uses the newest ones
+        @test MLIRGenerator.dialects_version(v"99") == last(versions)
+        @test_throws "no dialect wrappers for MLIR 1," MLIRGenerator.dialects_version(v"1")
+
+        @test MLIR.Dialects.DIALECTS_VERSION == VersionNumber(Base.libllvm_version.major)
+        @test ScriptMLIR.Dialects.DIALECTS_VERSION == VersionNumber(Base.libllvm_version.major)
+    end
+
     @testset "several bindings in one task" begin
         ctx = MLIR.IR.Context()
         MLIR.IR.activate(ctx)
@@ -128,5 +142,16 @@ end
         @test_throws "missing argument `libmlir" macroexpand(mod, :($MLIRGenerator.@include_mlir_api version = v"21"))
         @test_throws "not defined" macroexpand(mod, :($MLIRGenerator.@include_mlir_api libmlir = nolib version = v"21"))
         @test_throws "dotted path" macroexpand(mod, :($MLIRGenerator.@include_mlir_api libmlir = f() version = v"21"))
+        @test_throws "given more than once" macroexpand(
+            mod, :($MLIRGenerator.@include_mlir_api libmlir = "x" version = v"21" version = v"21")
+        )
+        # wrappers newer than the library
+        newer = VersionNumber(Base.libllvm_version.major + 1)
+        @test_throws "requested, but `API` is bound to" macroexpand(
+            ScriptMLIR.Dialects, :($MLIRGenerator.@include_mlir_dialects version = $newer)
+        )
+        @test_throws "unknown argument `libmlir`" macroexpand(
+            ScriptMLIR.Dialects, :($MLIRGenerator.@include_mlir_dialects libmlir = "x")
+        )
     end
 end
